@@ -41,6 +41,10 @@ playerWindow = control.playerWindow
 
 # Progress below this is "just started"; it must never become a remote resume point.
 from resources.lib.modules.playback_progress import MIN_RESUME_PERCENT as _MIN_SCROBBLE_PERCENT
+# Non-zero offset returned when a percent resume point exists but meta has no
+# runtime. It only marks that a resume is pending; Player._seek_resume seeks to
+# resume_percent of the file's real length.
+_RESUME_BY_PERCENT = 1.0
 
 
 def _remote_playback_enabled(scrobble_source, provider_source, markwatched_setting):
@@ -205,6 +209,7 @@ class Player(xbmc.Player):
 		self.offset = '0'
 		self.trakt_resume_percent = None
 		self.mdblist_resume_percent = None
+		self.resume_percent = None
 		self.media_length = 0
 		self.current_time = 0
 		self.meta = {}
@@ -299,6 +304,7 @@ class Player(xbmc.Player):
 				bookmark = Bookmarks()
 				self.trakt_resume_percent = None
 				self.mdblist_resume_percent = None
+				self.resume_percent = None
 				# Kodi's fourth plugin argument is resume:true only when the caller asked
 				# Kodi to resume (PlayMedia(url,resume) or JSON-RPC Player.Open with
 				# resume). Umbrella list items carry no Kodi resume point, so Kodi shows
@@ -310,11 +316,13 @@ class Player(xbmc.Player):
 				self.offset = bookmark.get(name=self.name, imdb=imdb, tmdb=tmdb, tvdb=tvdb, season=season, episode=episode, year=self.year, runtime=meta.get('duration') if meta else 0, kodi_resume=kodi_resume)
 				self.trakt_resume_percent = bookmark.trakt_resume_percent
 				self.mdblist_resume_percent = bookmark.mdblist_resume_percent
+				self.resume_percent = bookmark.resume_percent
 				self.custom_rewatch = bookmark.custom_rewatch
 			except:
 				if self.debuglog:
 					log_utils.log('Get offset failed in player play_source name:%s imdb: %s tmdb: %s tvdb: %s' % (str(self.name), imdb, tmdb, tvdb),1)
 				self.offset = '0'
+				self.resume_percent = None
 			if self.offset == '-1':
 				if self.debuglog:
 					log_utils.log('User requested playback cancel', level=log_utils.LOGDEBUG)
@@ -1171,6 +1179,9 @@ class Player(xbmc.Player):
 					progress = None
 					if getSetting('scrobble.source') == '1': progress = self.trakt_resume_percent
 					elif getSetting('scrobble.source') == '3': progress = self.mdblist_resume_percent
+					# Percent resume points accepted before playback (every source except
+					# PunchPlay). Needed when meta had no runtime and offset is only a marker.
+					if progress is None: progress = self.resume_percent
 					target = float(self.offset) if progress is None else float(progress) * self.getTotalTime() / 100
 					if target <= 0: return False
 					self.seekTime(target)
@@ -1992,60 +2003,82 @@ class Bookmarks:
 		self.scrobCredentials = scrob.getScrobCredentialsInfo()
 		self.punchplayCredentials = punchplay.getPunchPlayCredentialsInfo()
 		self.custom_rewatch = False
+	@staticmethod
+	def _runtime_seconds(runtime):
+		"""Runtime in seconds as a float, or None when it is missing or not a number.
+
+		Callers pass ints, floats, numeric strings ('6120', '6120.0') or None/'None'
+		(TMDb sometimes returns None as a string)."""
+		try:
+			value = float(runtime)
+			return value if value > 0 else None
+		except (TypeError, ValueError):
+			return None
+
+	def _percent_offset(self, progress, runtime_s, ck, name):
+		"""Turn a percent resume point into (offset, display_offset).
+
+		runtime_s is only an estimate: playback recomputes the position from
+		resume_percent and the file's real length (see Player._seek_resume), so a
+		missing runtime must not drop the resume point. Lists (ck=True) divide the
+		result by their own runtime, so without one there is nothing to return."""
+		self.resume_percent = progress
+		if runtime_s: return (progress / 100) * runtime_s, (progress / 100) * runtime_s
+		log_utils.log('Bookmarks: no runtime for %s; resuming at %.1f%% using the file length' % (name, progress), level=log_utils.LOGDEBUG)
+		if ck: return None, None
+		return _RESUME_BY_PERCENT, None
+
 	def get(self, name, imdb=None, tmdb=None, tvdb=None, season=None, episode=None, year='0', runtime=None, ck=False, kodi_resume=None):
 		self.trakt_resume_percent = None
 		self.mdblist_resume_percent = None
+		self.resume_percent = None
 		markwatched_percentage = int(getSetting('markwatched.percent')) or 85
 		offset = '0'
-		scrobbble = 'Local Bookmark'
+		display_offset = None
+		progress = None
 		scrobbble = 'Local Bookmark'
 		punchplay_paused_at = None
 		if getSetting('bookmarks') != 'true': return offset
+		runtime_s = self._runtime_seconds(runtime)
 		resume_source = getSetting('scrobble.source')
 		if self.traktCredentials and resume_source == '1':
 			scrobbble = 'Trakt Resume Point'
-			scrobbble = 'Trakt Resume Point'
 			try:
-				if not runtime or runtime == 'None': return offset # TMDB sometimes return None as string. duration pulled from kodi library if missing from meta
 				progress = float(fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
-				offset = (progress / 100) * runtime # runtime vs. media_length can differ resulting in 10-30sec difference using Trakt scrobble, meta providers report runtime in full minutes
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				seekable = (2 <= progress <= int(markwatched_percentage))
 				if not seekable: return '0'
+				# runtime vs. media_length can differ resulting in 10-30sec difference using Trakt scrobble, meta providers report runtime in full minutes
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 				self.trakt_resume_percent = progress
 			except:
 				log_utils.error()
 				return '0'
 		elif self.simklCredentials and resume_source == '2':
 			scrobbble = 'Simkl Resume Point'
-			scrobbble = 'Simkl Resume Point'
 			try:
-				if not runtime or runtime == 'None': return offset
 				progress = float(simklsync.fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
-				offset = (progress / 100) * runtime
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				seekable = (2 <= progress <= int(markwatched_percentage))
 				if not seekable: return '0'
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 			except:
 				log_utils.error()
 				return '0'
 		elif self.mdblistCredentials and resume_source == '3':
 			scrobbble = 'MDBList Resume Point'
-			scrobbble = 'MDBList Resume Point'
 			try:
-				if not runtime or runtime == 'None': return offset
 				from resources.lib.database import mdbsync
 				progress = float(mdbsync.fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
-				offset = (progress / 100) * runtime
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				seekable = (2 <= progress <= int(markwatched_percentage))
 				if not seekable: return '0'
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 				self.mdblist_resume_percent = progress
 			except:
 				log_utils.error()
 				return '0'
 		elif self.customCredentials and resume_source == '4':
-			scrobbble = '%s Resume Point' % customtrakt.getCustomServiceName()
 			scrobbble = '%s Resume Point' % customtrakt.getCustomServiceName()
 			try:
 				from resources.lib.database import customtraktsync
@@ -2054,43 +2087,39 @@ class Bookmarks:
 					customtraktsync.delete_bookmark(imdb, tvdb or '', season, episode, tmdb=tmdb)
 					self.custom_rewatch = True
 					return '0'
-				if not runtime or runtime == 'None': return offset
 				progress = float(customtraktsync.fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
-				offset = (progress / 100) * runtime
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				# A custom-server rewatch may be stopped very early. Any real progress
 				# belongs to the new watch cycle and must remain resumable.
 				seekable = (_MIN_SCROBBLE_PERCENT <= progress < int(markwatched_percentage))
 				if not seekable: return '0'
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 			except:
 				log_utils.error()
 				return '0'
 		elif self.floppyCredentials and resume_source == '5':
 			scrobbble = 'Floppy Resume Point'
-			scrobbble = 'Floppy Resume Point'
 			try:
-				if not runtime or runtime == 'None': return offset
 				from resources.lib.database import floppysync
 				progress = float(floppysync.fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
-				offset = (progress / 100) * runtime
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				seekable = (2 <= progress <= int(markwatched_percentage))
 				if not seekable: return '0'
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 			except:
 				log_utils.error()
 				return '0'
 		elif self.scrobCredentials and resume_source == '6':
 			scrobbble = 'Scrob Resume Point'
 			try:
-				if not runtime or runtime == 'None': return offset
 				from resources.lib.database import scrobsync
 				progress = float(scrobsync.fetch_bookmarks(imdb, tmdb, tvdb, season, episode))
 				if progress <= 0:
 					progress = float(scrob.get_resume_percent(tmdb, season=season, episode=episode) or 0)
-				offset = (progress / 100) * runtime
-				display_offset = offset # offset is already in seconds (runtime is in seconds)
 				seekable = (2 <= progress <= int(markwatched_percentage))
 				if not seekable: return '0'
+				offset, display_offset = self._percent_offset(progress, runtime_s, ck, name)
+				if offset is None: return '0'
 			except:
 				log_utils.error()
 				return '0'
@@ -2139,9 +2168,12 @@ class Bookmarks:
 		# auto-resume/prompt setting decides. The prompt is the only one shown
 		# because list items give Kodi no resume point (see control.set_info).
 		if kodi_resume is True: return offset
-		minutes, seconds = divmod(display_offset, 60)
-		hours, minutes = divmod(minutes, 60)
-		label = '%02d:%02d:%02d' % (hours, minutes, seconds)
+		if display_offset is None: # runtime unknown: show the saved percentage instead of a guessed time
+			label = '%d%%' % round(progress)
+		else:
+			minutes, seconds = divmod(display_offset, 60)
+			hours, minutes = divmod(minutes, 60)
+			label = '%02d:%02d:%02d' % (hours, minutes, seconds)
 		label = getLS(32502) % label
 		if getSetting('bookmarks.auto') == 'false':
 			select = control.yesnocustomDialog(label, scrobbble, '', str(name), 'Cancel Playback', getLS(32503), getLS(32501))
